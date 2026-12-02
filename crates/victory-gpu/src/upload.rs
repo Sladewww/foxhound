@@ -14,6 +14,7 @@
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
 
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
@@ -232,48 +233,87 @@ fn from_pool(len: usize) -> Option<usize> {
     })
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages). From [`EARLY`], then
-/// the pool, then wherever the window has room. A search of a full window
-/// takes long in the kernel; after one failed, none is made for a second
-/// (PR #88: thousands of searches a frame, 30 s frames, the title's
-/// watchdog).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
-    static FAILED_AT_MS: AtomicU64 = AtomicU64::new(0);
-    // The smallest request refused within that second: a smaller one is
-    // still looked for (one failed search of a large window refused every
-    // search for a second, whatever its size: review finding N2).
-    static FAILED_LEN: AtomicU64 = AtomicU64::new(u64::MAX);
-    static FAILURES: AtomicU64 = AtomicU64::new(0);
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    reserve_space();
-    if let Some(at) = from_early(len).or_else(|| from_pool(len)) {
-        return Some(at);
+const SEARCH_COOLDOWN: Duration = Duration::from_secs(1);
+
+struct WindowSearch {
+    /// Failed fixed-size or arena searches suppress requests at least as large.
+    failed: Option<(Duration, usize)>,
+    /// Even smaller arena requests must wait once an arena search runs out of room.
+    arena_failed_at: Option<Duration>,
+    failures: u64,
+}
+
+impl WindowSearch {
+    const fn new() -> Self {
+        Self { failed: None, arena_failed_at: None, failures: 0 }
     }
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
-    let failed = FAILED_AT_MS.load(Relaxed);
-    if failed != 0 && now < failed + 1000 {
-        if len as u64 >= FAILED_LEN.load(Relaxed) {
+
+    fn reserve(
+        &mut self,
+        preferred: usize,
+        minimum: usize,
+        is_arena: bool,
+        now: impl Fn() -> Duration,
+        mut allocate: impl FnMut(usize) -> Result<usize, u32>,
+    ) -> Option<Result<(usize, usize), u32>> {
+        let started = now();
+        let cooling_down = |at| started.saturating_sub(at) < SEARCH_COOLDOWN;
+        if is_arena && self.arena_failed_at.is_some_and(cooling_down) {
             return None;
         }
-    } else {
-        FAILED_LEN.store(u64::MAX, Relaxed);
+        let threshold = self.failed.filter(|&(at, _)| cooling_down(at)).map(|(_, len)| len);
+        let mut last_failure = None;
+        for len in [Some(preferred), (minimum < preferred).then_some(minimum)].into_iter().flatten() {
+            if threshold.is_some_and(|failed| len >= failed) {
+                continue;
+            }
+            match allocate(len) {
+                Ok(at) => return Some(Ok((at, len))),
+                Err(error) => last_failure = Some((len, error)),
+            }
+        }
+        let (len, error) = last_failure?;
+        let failed_at = now();
+        self.failed = Some((failed_at, len));
+        if is_arena {
+            self.arena_failed_at = Some(failed_at);
+        }
+        self.failures += 1;
+        Some(Err(error))
     }
-    match allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) {
-        Ok(at) => Some(at),
+}
+
+/// Fresh zeroed memory in [4 GiB, 2^37), from an early piece or the pool
+/// before searching the window. Fixed-size requests keep the size-aware cooldown.
+pub(crate) fn reserve(len: usize) -> Option<usize> {
+    reserve_in_window(len, len, false).map(|(at, _)| at)
+}
+
+fn reserve_in_window(preferred: usize, minimum: usize, is_arena: bool) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+    static SEARCH: Mutex<WindowSearch> = Mutex::new(WindowSearch::new());
+    static START: OnceLock<Instant> = OnceLock::new();
+    reserve_space();
+    if let Some(at) = from_early(preferred).or_else(|| from_pool(preferred)) {
+        return Some((at, preferred));
+    }
+    let mut search = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+    let start = START.get_or_init(Instant::now);
+    let result = search.reserve(preferred, minimum, is_arena, || start.elapsed(), |len| {
+        allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH)
+    })?;
+    let times = search.failures;
+    drop(search);
+    match result {
+        Ok(arena) => Some(arena),
         Err(error) => {
-            FAILED_AT_MS.store(now, Relaxed);
-            FAILED_LEN.fetch_min(len as u64, Relaxed);
-            let n = FAILURES.fetch_add(1, Relaxed) + 1;
-            if n.is_power_of_two() {
+            if times.is_power_of_two() {
                 tracing::warn!(
-                    bytes = len,
+                    bytes = preferred,
+                    minimum_bytes = minimum,
                     error,
-                    times = n,
-                    "no room left below 2^37 for memory shaders read by address; none as large looked for again for a second"
+                    times,
+                    "no room left below 2^37 for memory shaders read by address; searches are limited for a second"
                 );
             }
             None
@@ -300,8 +340,9 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let bytes = blocks.checked_mul(BLOCK)?;
-                let Some(at) = reserve(bytes) else {
+                let preferred = blocks.checked_mul(BLOCK)?;
+                let minimum = n * BLOCK;
+                let Some((at, bytes)) = reserve_in_window(preferred, minimum, true) else {
                     // Better than null, which the title throws on, ending
                     // the game: its shaders may read zeros from this.
                     static TOLD: std::sync::Once = std::sync::Once::new();
@@ -310,7 +351,7 @@ impl Upload {
                 };
                 crate::shadow::register(at, at as u64, bytes as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, ends: vec![0; blocks] });
+                arenas.push(Arena { at, ends: vec![0; bytes / BLOCK] });
                 (arenas.len() - 1, 0)
             }
         };
@@ -351,6 +392,50 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_arena_pair_limits_repeated_searches_for_one_second() {
+        let mut search = WindowSearch::new();
+        let mut attempts = Vec::new();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut allocate = |bytes| {
+            attempts.push(bytes);
+            clock.set(clock.get() + Duration::from_millis(100));
+            Err(8)
+        };
+        assert_eq!(search.reserve(ARENA, 3 * BLOCK, true, || clock.get(), &mut allocate), Some(Err(8)));
+        for ms in [200, 900, 1000, 1199] {
+            clock.set(Duration::from_millis(ms));
+            assert_eq!(search.reserve(ARENA, BLOCK, true, || clock.get(), &mut allocate), None);
+        }
+        clock.set(Duration::from_millis(1200));
+        assert_eq!(search.reserve(ARENA, BLOCK, true, || clock.get(), &mut allocate), Some(Err(8)));
+        assert_eq!(attempts, [ARENA, 3 * BLOCK, ARENA, BLOCK]);
+    }
+
+    #[test]
+    fn a_small_arena_success_does_not_start_the_cooldown() {
+        let mut search = WindowSearch::new();
+        let now = || Duration::ZERO;
+        let mut attempts = Vec::new();
+        let allocate = |bytes| {
+            attempts.push(bytes);
+            if bytes == ARENA { Err(8) } else { Ok(0x1_0000_0000) }
+        };
+        assert_eq!(search.reserve(ARENA, 3 * BLOCK, true, now, allocate), Some(Ok((0x1_0000_0000, 3 * BLOCK))));
+        assert_eq!(attempts, [ARENA, 3 * BLOCK]);
+        assert_eq!(search.reserve(ARENA, ARENA, true, now, |_| Ok(0x1_0040_0000)), Some(Ok((0x1_0040_0000, ARENA))));
+    }
+
+    #[test]
+    fn fixed_size_requests_can_still_search_below_a_failed_size() {
+        let mut search = WindowSearch::new();
+        let now = || Duration::ZERO;
+        assert_eq!(search.reserve(ARENA, ARENA, false, now, |_| Err(8)), Some(Err(8)));
+        assert_eq!(search.reserve(ARENA, ARENA, false, now, |_| panic!("duplicate search")), None);
+        assert_eq!(search.reserve(BLOCK, BLOCK, false, now, |_| Ok(0x1_0000_0000)), Some(Ok((0x1_0000_0000, BLOCK))));
+    }
+
 
     #[test]
     fn a_failed_commit_can_retry_the_same_reservation() {
